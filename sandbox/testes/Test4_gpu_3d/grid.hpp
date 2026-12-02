@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 #include <omp.h>
 
 #ifdef __linux__
@@ -13,16 +14,16 @@
 #endif
 
 // ============================================================================
-// CAMPO DE POPULAÇÕES GENÉRICO (Funciona para D3Q19, D3Q27, D3Q7 térmico/MHD!)
-// Usa 1 Única Grelha com Esoteric Twist (f0 + NUM_PAIRS positivos + NUM_PAIRS opostos)
+// CAMPO DE POPULAÇÕES GENÉRICO (D3Q7, D3Q13, D3Q19, D3Q27, D3Q41)
+// 1 Única Grelha com Esoteric Twist (f0 + NUM_PAIRS positivos + NUM_PAIRS opostos)
 // ============================================================================
-template <typename Lattice>
+template <LatticeType Lattice>
 struct LatticeField {
     static constexpr size_t ALIGNMENT    = 64;
     static constexpr size_t NUM_PAIRS    = Lattice::NUM_PAIRS;
-    static constexpr size_t TOTAL_PLANES = 1 + 2 * NUM_PAIRS; // 19 no D3Q19, 27 no D3Q27, 7 no D3Q7
+    static constexpr size_t TOTAL_PLANES = 1 + 2 * NUM_PAIRS;
 
-    size_t plane_pitch{0}; // Em elementos lbm_real (SEMPRE size_t de 64 bits!)
+    size_t plane_pitch{0}; // Em elementos lbm_real (64 bits!)
 
     lbm_real* __restrict__ f_raw_ptr{nullptr};
     lbm_real* __restrict__ f0_ptr{nullptr};    // 1 plano (repouso)
@@ -39,7 +40,7 @@ struct LatticeField {
         deallocate();
         plane_pitch = pitch_elements;
 
-        // Nota: plane_pitch já é múltiplo de 16 -> total_bytes é sempre múltiplo de 64B (exigência do aligned_alloc)
+        // plane_pitch é múltiplo de 16 -> total_bytes é sempre múltiplo de 64B (exigência do aligned_alloc)
         const size_t total_bytes = TOTAL_PLANES * plane_pitch * sizeof(lbm_real);
         f_raw_ptr = static_cast<lbm_real*>(std::aligned_alloc(ALIGNMENT, total_bytes));
         if (!f_raw_ptr) {
@@ -53,7 +54,7 @@ struct LatticeField {
         f_neg_ptr = f_raw_ptr + (1 + NUM_PAIRS) * plane_pitch;
     }
 
-    // Troca instantânea no fim de cada passo do Esoteric Twist (0 bytes movidos, elimina if (step % 2)!)
+    // Troca instantânea no fim de cada passo do Esoteric Twist (0 bytes movidos, elimina if (step % 2))
     inline void swap_halves() noexcept {
         std::swap(f_pos_ptr, f_neg_ptr);
     }
@@ -72,18 +73,62 @@ struct LatticeField {
 };
 
 // ============================================================================
-// GRELHA GEOMÉTRICA 3D + HALO ALINHADO + BLOCOS 32^3 + LISTAS SoA
+// AGRUPAMENTO DE BLOCOS 32x8x8 POR FLAGS DE TEMPO DE COMPILAÇÃO (HasSolid, HasSponge)
 // ============================================================================
-template <typename FluidLattice>
-struct Grid3D {
-    static constexpr size_t ALIGNMENT = 64;
-    static constexpr int    BLOCK_DIM = 32;
+struct BlockBuckets {
+    std::vector<Block3D> pure_fluid;       // HasSolid=false, HasSponge=false (100% branchless!)
+    std::vector<Block3D> sponge_only;      // HasSolid=false, HasSponge=true  (esponjas fundidas!)
+    std::vector<Block3D> solid_only;       // HasSolid=true,  HasSponge=false (paredes sólidas!)
+    std::vector<Block3D> solid_and_sponge; // HasSolid=true,  HasSponge=true  (cantos mistos)
 
-    // Halo: 16 em X dá alinhamento 64B em float (128B em double) com apenas +32 células/linha!
-    // Em Y e Z basta 1 célula de cada lado.
-    static constexpr int HALO_X = 16;
-    static constexpr int HALO_Y = 1;
-    static constexpr int HALO_Z = 1;
+    bool empty() const noexcept {
+        return pure_fluid.empty() && sponge_only.empty() &&
+               solid_only.empty() && solid_and_sponge.empty();
+    }
+
+    size_t total_blocks() const noexcept {
+        return pure_fluid.size() + sponge_only.size() +
+               solid_only.size() + solid_and_sponge.size();
+    }
+
+    void clear() {
+        pure_fluid.clear();
+        sponge_only.clear();
+        solid_only.clear();
+        solid_and_sponge.clear();
+    }
+
+    void shrink_to_fit() {
+        pure_fluid.shrink_to_fit();
+        sponge_only.shrink_to_fit();
+        solid_only.shrink_to_fit();
+        solid_and_sponge.shrink_to_fit();
+    }
+
+    size_t memory_bytes() const noexcept {
+        return (pure_fluid.capacity() + sponge_only.capacity() +
+                solid_only.capacity() + solid_and_sponge.capacity()) * sizeof(Block3D);
+    }
+};
+
+// ============================================================================
+// GRELHA GEOMÉTRICA 3D + HALO ALINHADO + BLOCOS 32x8x8 + FRONTEIRAS SoA
+// ============================================================================
+template <LatticeType FluidLattice>
+struct Grid3D {
+    static_assert(FluidLattice::DIM == 3, "Grid3D exige uma rede 3D!");
+
+    static constexpr size_t ALIGNMENT = 64;
+
+    // Blocos uniformes 32x8x8: 32 em X (2x AVX-512 / 1 Warp CUDA), 8x8 em Y,Z (58 KB L1/L2, CUDA 32x8=256t)
+    static constexpr int BLOCK_X = 32;
+    static constexpr int BLOCK_Y = 8;
+    static constexpr int BLOCK_Z = 8;
+
+    // Halo automático em função da rede (1 para D3Q19/D3Q27, 3 para D3Q41; HALO_X sempre múltiplo de 16 -> 64B!)
+    static constexpr int HALO_X = ((FluidLattice::HALO + 15) / 16) * 16;
+    static constexpr int HALO_Y = FluidLattice::HALO;
+    static constexpr int HALO_Z = FluidLattice::HALO;
 
     // Dimensões físicas reais do fluido
     int nx{0}, ny{0}, nz{0};
@@ -93,24 +138,22 @@ struct Grid3D {
 
     size_t phys_cells{0};   // nx * ny * nz
     size_t alloc_cells{0};  // stride_x * stride_y * stride_z
-    size_t plane_pitch{0};  // Alinhado a 64B e protegido contra 4K Aliasing
+    size_t plane_pitch{0};  // Múltiplo ímpar de 16 -> alinhado a 64B e livre de 4K Aliasing / L1 Conflicts
 
-    // Mapa de geometria (mesmo layout padded das populações -> 1 só índice idx para tudo!)
+    // Mapa de geometria (mesmo layout padded das populações -> 1 só índice idx para tudo)
     CellType* __restrict__ flag_field_ptr{nullptr};
 
-    // Campo de populações do fluido (D3Q19 ou D3Q27)
-    // (No futuro: basta adicionar LatticeField<D3Q7> thermal; aqui!)
+    // Campo de populações do fluido (D3Q19, D3Q27, D3Q41...)
     LatticeField<FluidLattice> fluid;
 
-    // Listas de blocos 32x32x32 pré-classificados (Zero if-else no interior!)
-    std::vector<Block32> outer_blocks; // Blocos exteriores -> TRT / BGK rápido
-    std::vector<Block32> inner_blocks; // Blocos perto do buraco negro -> MRT completo
+    // Blocos 32x8x8 pré-classificados (ordem Z-major para NUMA First-Touch)
+    BlockBuckets outer_blocks; // Blocos exteriores -> outer_collision
+    BlockBuckets inner_blocks; // Blocos perto do centro -> inner_collision
 
-    // Listas esparsas de fronteira em SoA puro ("Scaffold")
+    // Listas esparsas de fronteira em SoA puro (esponjas agora são 100% analíticas fundidas!)
     WallLinkList     wall_links;   // Paredes retas (q=0.5) ou curvas (Bouzidi)
-    OpenBoundaryList inlet_nodes;  // Entradas de velocidade/pressão
-    OpenBoundaryList outlet_nodes; // Saídas / extrapolação
-    SpongeList       sponge_nodes; // Zonas de amortecimento
+    OpenBoundaryList inlet_nodes;  // Entradas (Ladd Velocity Bounce-Back)
+    OpenBoundaryList outlet_nodes; // Saídas   (Ginzburg Anti-Bounce-Back)
 
     double vtk_io_time_sec{0.0};
 
@@ -120,8 +163,6 @@ struct Grid3D {
     Grid3D(const Grid3D&) = delete;
     Grid3D& operator=(const Grid3D&) = delete;
 
-    // --- Conversores explícitos de coordenadas (evitam bugs off-by-one com o Halo!) ---
-
     // Coordenada física (0..nx-1, 0..ny-1, 0..nz-1) -> índice linear em memória
     inline lbm_int idx_phys(int px, int py, int pz) const noexcept {
         return static_cast<lbm_int>(
@@ -129,7 +170,7 @@ struct Grid3D {
         );
     }
 
-    // Coordenada já em memória (HALO_X..HALO_X+nx-1, 1..ny, 1..nz) -> índice linear
+    // Coordenada em memória (HALO_X..HALO_X+nx-1, HALO_Y..HALO_Y+ny-1, HALO_Z..HALO_Z+nz-1) -> índice linear
     inline lbm_int idx_mem(int mx, int my, int mz) const noexcept {
         return static_cast<lbm_int>(
             (static_cast<size_t>(mz) * stride_y + my) * stride_x + mx
@@ -145,24 +186,20 @@ struct Grid3D {
         nx = x; ny = y; nz = z;
         phys_cells = static_cast<size_t>(nx) * ny * nz;
 
-        // stride_x: [HALO_X à esquerda] + [nx reais] + [>=1 halo à direita], arredondado a múltiplo de 16
-        stride_x = ((nx + HALO_X + 1 + 15) / 16) * 16;
+        // stride_x: [HALO_X à esquerda] + [nx reais] + [>= FluidLattice::HALO à direita], múltiplo de 16
+        stride_x = ((nx + HALO_X + FluidLattice::HALO + 15) / 16) * 16;
         stride_y = ny + 2 * HALO_Y;
         stride_z = nz + 2 * HALO_Z;
 
         alloc_cells = static_cast<size_t>(stride_x) * stride_y * stride_z;
 
-        // Verifica se o índice máximo cabe em lbm_int (uint32_t -> até ~4.29 mil milhões de células)
         if (alloc_cells >= static_cast<size_t>(UINT32_MAX)) {
             throw std::overflow_error("Grelha excede o limite de uint32_t (4.29G células). Altera lbm_int para uint64_t.");
         }
 
-        // Alinha plane_pitch a múltiplo de 16 elementos (>= 64B em float e >= 128B em double)
+        // Múltiplo ÍMPAR de 16 elementos -> alinhado a 64B (128B em double) e coprimo com 64 sets L1 / 4KB!
         plane_pitch = ((alloc_cells + 15) / 16) * 16;
-
-        // Proteção anti-4K Aliasing entre planos na Cache L1
-        constexpr size_t page_elems = 4096 / sizeof(lbm_real);
-        if ((plane_pitch % page_elems) == 0) {
+        if (((plane_pitch / 16) & 1ULL) == 0) {
             plane_pitch += 16;
         }
 
@@ -185,7 +222,6 @@ struct Grid3D {
                 }
             }
         }
-        // Limpa padding final para o Valgrind/ASan
         for (size_t i = alloc_cells; i < flag_bytes; ++i) {
             flag_field_ptr[i] = CellType::FLUID;
         }
@@ -217,7 +253,6 @@ struct Grid3D {
         wall_links.clear();
         inlet_nodes.clear();
         outlet_nodes.clear();
-        sponge_nodes.clear();
         nx = ny = nz = stride_x = stride_y = stride_z = 0;
         phys_cells = alloc_cells = plane_pitch = 0;
     }
@@ -226,11 +261,11 @@ struct Grid3D {
         size_t bytes = 0;
         if (flag_field_ptr) bytes += ((alloc_cells + ALIGNMENT - 1) / ALIGNMENT) * ALIGNMENT;
         bytes += fluid.memory_bytes();
-        bytes += (outer_blocks.capacity() + inner_blocks.capacity()) * sizeof(Block32);
+        bytes += outer_blocks.memory_bytes();
+        bytes += inner_blocks.memory_bytes();
         bytes += wall_links.memory_bytes();
         bytes += inlet_nodes.memory_bytes();
         bytes += outlet_nodes.memory_bytes();
-        bytes += sponge_nodes.memory_bytes();
         return bytes;
     }
 };

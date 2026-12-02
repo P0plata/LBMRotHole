@@ -18,6 +18,7 @@ struct D3Q19 {
     static constexpr int Q         = 19;
     static constexpr int NUM_PAIRS = 9;
     static constexpr int Q_MOVING  = 18;
+    static constexpr int HALO = 1;
 
     // Ordem dos 9 pares:
     //  Faces (3):   0:(+1,0,0), 1:(0,+1,0), 2:(0,0,+1)
@@ -130,6 +131,7 @@ struct D3Q27 {
     static constexpr int Q         = 27;
     static constexpr int NUM_PAIRS = 13;
     static constexpr int Q_MOVING  = 26;
+    static constexpr int HALO = 1;
 
     // 0..2: Faces | 3..8: Arestas | 9..12: Cantos | 13..25: Opostas exatas
     static constexpr int cx[Q_MOVING] = {
@@ -186,7 +188,7 @@ struct D3Q27 {
 namespace LBM {
 
     // Deslocamento linear COM SINAL (ptrdiff_t!) até ao vizinho na direção d (usado no Esoteric Twist!)
-    template <typename Lattice>
+    template <LatticeType  Lattice>
     constexpr LBM_INLINE ptrdiff_t neighbor_offset(int d, int stride_x, int stride_y) noexcept {
         return static_cast<ptrdiff_t>(Lattice::cx[d])
              + static_cast<ptrdiff_t>(Lattice::cy[d]) * stride_x
@@ -195,14 +197,14 @@ namespace LBM {
 
     // --- EQUILÍBRIO (Maxwell-Boltzmann 2ª ordem, parametrizado por cs^2 da rede!) ---
 
-    template <typename Lattice>
+    template <LatticeType  Lattice>
     constexpr LBM_INLINE lbm_real compute_feq0(lbm_real rho, lbm_real u_sq) noexcept {
         constexpr lbm_real ONE = static_cast<lbm_real>(1.0);
         return Lattice::w0 * rho * (ONE - Lattice::half_inv_cs2 * u_sq);
     }
 
     // Equilíbrio para 1 direção individual d (0 .. Q_MOVING-1)
-    template <typename Lattice>
+    template <LatticeType  Lattice>
     constexpr LBM_INLINE lbm_real compute_feq(int d, lbm_real rho,
                                               lbm_real ux, lbm_real uy, lbm_real uz,
                                               lbm_real u_sq) noexcept {
@@ -211,32 +213,16 @@ namespace LBM {
         return Lattice::w[d] * rho * (ONE + Lattice::inv_cs2 * cu + Lattice::inv_2cs4 * cu * cu - Lattice::half_inv_cs2 * u_sq);
     }
 
-    // Equilíbrio por PAR OPOSTO p (0 .. NUM_PAIRS-1): devolve (feq_pos, feq_neg) com METADE das contas!
-    // Perfeito para BGK, TRT e Esoteric Twist!
-    template <typename Lattice>
-    constexpr LBM_INLINE void compute_feq_pair(int p, lbm_real rho,
-                                               lbm_real ux, lbm_real uy, lbm_real uz,
-                                               lbm_real u_sq,
-                                               lbm_real& feq_pos, lbm_real& feq_neg) noexcept {
-        constexpr lbm_real ONE = static_cast<lbm_real>(1.0);
-        const lbm_real cu    = Lattice::cxr[p] * ux + Lattice::cyr[p] * uy + Lattice::czr[p] * uz;
-        const lbm_real w_rho = Lattice::w[p] * rho;
-        const lbm_real even  = ONE - Lattice::half_inv_cs2 * u_sq + Lattice::inv_2cs4 * cu * cu;
-        const lbm_real odd   = Lattice::inv_cs2 * cu;
-
-        feq_pos = w_rho * (even + odd);
-        feq_neg = w_rho * (even - odd);
-    }
 
     // --- FORÇAS DE GUO (2002) GENÉRICAS (Serve para BGK e TRT!) ---
 
-    template <typename Lattice>
+    template <LatticeType  Lattice>
     constexpr LBM_INLINE lbm_real compute_S0_guo(lbm_real u_dot_F, lbm_real force_factor) noexcept {
         return (force_factor * Lattice::w0) * (-Lattice::inv_cs2 * u_dot_F);
     }
 
     // Termo de Guo para 1 direção individual d
-    template <typename Lattice>
+    template <LatticeType  Lattice>
     constexpr LBM_INLINE lbm_real compute_S_guo(int d,
                                                 lbm_real ux, lbm_real uy, lbm_real uz,
                                                 lbm_real fx, lbm_real fy, lbm_real fz,
@@ -249,7 +235,7 @@ namespace LBM {
     // Termo de Guo por PAR OPOSTO p (0 .. NUM_PAIRS-1):
     // - No BGK passas: fp = fm = (1 - 0.5 * omega)
     // - No TRT passas: fp = (1 - 0.5 * omega_p), fm = (1 - 0.5 * omega_m)
-    template <typename Lattice>
+    template <LatticeType  Lattice>
     constexpr LBM_INLINE void compute_S_guo_pair(int p,
                                                  lbm_real ux, lbm_real uy, lbm_real uz,
                                                  lbm_real fx, lbm_real fy, lbm_real fz,
@@ -266,18 +252,55 @@ namespace LBM {
         S_neg = S_even - S_odd;
     }
 
-    // Preenche s_mrt[] com os valores padrão da rede (substituindo -1.0 por 1/tau)
-    // No initializer.cpp, se houver tau_MRT_filename (ou valores custom no JSON), basta sobrescrever por cima!
-    template <typename Lattice>
-    constexpr LBM_INLINE void fill_default_s_mrt(lbm_real s_mrt[Lattice::Q], lbm_real tau) noexcept {
+    // Devolve diretamente feq_plus (par) e feq_minus (ímpar) para o TRT — 1 único cálculo de cu!
+    template <LatticeType Lattice>
+    constexpr LBM_INLINE void compute_feq_trt_pair(int p, lbm_real rho,
+                                                   lbm_real ux, lbm_real uy, lbm_real uz,
+                                                   lbm_real u_sq,
+                                                   lbm_real& feq_plus, lbm_real& feq_minus) noexcept {
+        constexpr lbm_real ONE = static_cast<lbm_real>(1.0);
+        const lbm_real cu    = Lattice::cxr[p] * ux + Lattice::cyr[p] * uy + Lattice::czr[p] * uz;
+        const lbm_real w_rho = Lattice::w[p] * rho;
+        feq_plus  = w_rho * (ONE - Lattice::half_inv_cs2 * u_sq + Lattice::inv_2cs4 * cu * cu);
+        feq_minus = w_rho * (Lattice::inv_cs2 * cu);
+    }
+
+    // Equilíbrio por par oposto (feq_pos, feq_neg) para BGK — reutiliza compute_feq_trt_pair
+    template <LatticeType Lattice>
+    constexpr LBM_INLINE void compute_feq_pair(int p, lbm_real rho,
+                                               lbm_real ux, lbm_real uy, lbm_real uz,
+                                               lbm_real u_sq,
+                                               lbm_real& feq_pos, lbm_real& feq_neg) noexcept {
+        lbm_real feq_plus, feq_minus;
+        compute_feq_trt_pair<Lattice>(p, rho, ux, uy, uz, u_sq, feq_plus, feq_minus);
+        feq_pos = feq_plus + feq_minus;
+        feq_neg = feq_plus - feq_minus;
+    }
+
+    // Preenche s_mrt[0..Q-1]: usa s_mrt_default se a rede o definir (D3Q19), senão usa 1/tau (D3Q27/D3Q41)
+    template <LatticeType Lattice>
+    constexpr LBM_INLINE void fill_default_s_mrt(lbm_real* s_mrt, lbm_real tau) noexcept {
         const lbm_real s_nu = static_cast<lbm_real>(1.0) / tau;
-        for (int k = 0; k < Lattice::Q; ++k) {
-            s_mrt[k] = (Lattice::s_mrt_default[k] < static_cast<lbm_real>(0.0))
-                     ? s_nu
-                     : Lattice::s_mrt_default[k];
+        if constexpr (requires { Lattice::s_mrt_default[0]; }) {
+            for (int k = 0; k < Lattice::Q; ++k) {
+                s_mrt[k] = (Lattice::s_mrt_default[k] < static_cast<lbm_real>(0.0))
+                         ? s_nu
+                         : Lattice::s_mrt_default[k];
+            }
+        } else {
+            for (int k = 0; k < Lattice::Q; ++k) {
+                s_mrt[k] = s_nu;
+            }
         }
     }
 
+    // Asserts
+    static_assert(LatticeType<D3Q19>);
+    static_assert(LatticeType<D3Q27>);
+
 } // namespace LBM
+
+
+
 
 #endif // D_Q_HPP
